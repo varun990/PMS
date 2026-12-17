@@ -23,8 +23,9 @@ export default function LoginPage() {
       localStorage.setItem("role", res.data.role);
 
       const destinations = {
-        admin: "/admin",
-        manager: "/manager",
+        super_admin: "/admin",
+        project_manager: "/manager",
+        team_lead: "/team-lead",
         employee: "/employee",
       };
       const destination = destinations[res.data.role];
