@@ -7,41 +7,88 @@ import API from "../../lib/api";
 export default function LoginPage() {
   const router = useRouter();
   const [form, setForm] = useState({ email: "", password: "" });
+  const [mode, setMode] = useState("password");
+  const [code, setCode] = useState("");
+  const [codeSent, setCodeSent] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
+  const [noticeMessage, setNoticeMessage] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+
+  function finishSignIn(userData) {
+    localStorage.setItem("token", userData.token);
+    localStorage.setItem("role", userData.role);
+
+    const destinations = {
+      super_admin: "/admin",
+      project_manager: "/manager",
+      team_lead: "/team-lead",
+      employee: "/employee",
+    };
+    const destination = destinations[userData.role];
+    if (destination) router.push(destination);
+  }
 
   const login = async (event) => {
     event.preventDefault();
     setErrorMessage("");
+    setNoticeMessage("");
     setIsSubmitting(true);
 
     try {
       const res = await API.post("/login", form);
-
-      localStorage.setItem("token", res.data.token);
-      localStorage.setItem("role", res.data.role);
-
-      const destinations = {
-        super_admin: "/admin",
-        project_manager: "/manager",
-        team_lead: "/team-lead",
-        employee: "/employee",
-      };
-      const destination = destinations[res.data.role];
-      if (destination) router.push(destination);
+      finishSignIn(res.data);
     } catch (err) {
       if (!err?.response) {
         setErrorMessage("The login service is unavailable. Please try again shortly.");
       } else if (err.response.status === 401) {
         setErrorMessage("That email and password combination isn’t recognized.");
       } else {
-        setErrorMessage(`Sign-in failed (HTTP ${err.response.status}). Please try again.`);
+        setErrorMessage(err.response.data?.message || `Sign-in failed (HTTP ${err.response.status}). Please try again.`);
       }
     } finally {
       setIsSubmitting(false);
     }
   };
+
+  async function requestCode(event) {
+    event.preventDefault();
+    setErrorMessage("");
+    setNoticeMessage("");
+    setIsSubmitting(true);
+    try {
+      const response = await API.post("/login/code", { email: form.email });
+      setCodeSent(true);
+      setNoticeMessage(response.data.message);
+    } catch (error) {
+      setErrorMessage(error.response?.data?.message || "Unable to send a one-time code.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  async function verifyCode(event) {
+    event.preventDefault();
+    setErrorMessage("");
+    setNoticeMessage("");
+    setIsSubmitting(true);
+    try {
+      const response = await API.post("/login/verify-code", { email: form.email, code });
+      finishSignIn(response.data);
+    } catch (error) {
+      setErrorMessage(error.response?.data?.message || "The code could not be verified.");
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  function changeMode(nextMode) {
+    setMode(nextMode);
+    setCode("");
+    setCodeSent(false);
+    setErrorMessage("");
+    setNoticeMessage("");
+  }
 
   return (
     <main className="login-shell">
@@ -106,11 +153,11 @@ export default function LoginPage() {
           <div className="login-form-content">
             <div className="login-form-heading">
               <p className="login-form-kicker">YOUR WORKSPACE</p>
-              <h2 id="login-heading">Welcome back</h2>
-              <p>Sign in with your work account to continue.</p>
+              <h2 id="login-heading">{mode === "password" ? "Welcome back" : "Sign in with email code"}</h2>
+              <p>{mode === "password" ? "Sign in with your work account to continue." : "We’ll email a one-time code to your account."}</p>
             </div>
 
-            <form className="login-form" onSubmit={login}>
+            <form className="login-form" onSubmit={mode === "password" ? login : codeSent ? verifyCode : requestCode}>
               <div className="login-field">
                 <label htmlFor="login-email">Work email</label>
                 <div className="login-input-wrap">
@@ -128,56 +175,88 @@ export default function LoginPage() {
                     onChange={(event) => {
                       setForm({ ...form, email: event.target.value });
                       setErrorMessage("");
+                      setNoticeMessage("");
+                      setCode("");
+                      setCodeSent(false);
                     }}
                     required
                   />
                 </div>
               </div>
 
-              <div className="login-field">
-                <div className="login-label-row">
-                  <label htmlFor="login-password">Password</label>
-                  <span className="login-password-hint">Keep it private</span>
+              {mode === "password" ? (
+                <div className="login-field">
+                  <div className="login-label-row">
+                    <label htmlFor="login-password">Password</label>
+                    <span className="login-password-hint">Keep it private</span>
+                  </div>
+                  <div className="login-input-wrap">
+                    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="4.5" y="10" width="15" height="10" rx="2.5" />
+                      <path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v2" />
+                    </svg>
+                    <input
+                      id="login-password"
+                      type={showPassword ? "text" : "password"}
+                      name="password"
+                      placeholder="Enter your password"
+                      autoComplete="current-password"
+                      value={form.password}
+                      onChange={(event) => {
+                        setForm({ ...form, password: event.target.value });
+                        setErrorMessage("");
+                      }}
+                      required
+                    />
+                    <button
+                      className="login-visibility-button"
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                      aria-pressed={showPassword}
+                    >
+                      {showPassword ? (
+                        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                          <path d="m3 3 18 18M10.6 10.7a2 2 0 0 0 2.7 2.7" />
+                          <path d="M9.9 5.2A10.7 10.7 0 0 1 12 5c5.5 0 9 7 9 7a14.5 14.5 0 0 1-3.1 3.9M6.2 6.3C3.9 8 3 12 3 12s3.5 7 9 7c1.2 0 2.3-.3 3.2-.8" />
+                        </svg>
+                      ) : (
+                        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                          <path d="M3 12s3.5-7 9-7 9 7 9 7-3.5 7-9 7-9-7-9-7Z" />
+                          <circle cx="12" cy="12" r="2.5" />
+                        </svg>
+                      )}
+                    </button>
+                  </div>
                 </div>
-                <div className="login-input-wrap">
-                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                    <rect x="4.5" y="10" width="15" height="10" rx="2.5" />
-                    <path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v2" />
-                  </svg>
-                  <input
-                    id="login-password"
-                    type={showPassword ? "text" : "password"}
-                    name="password"
-                    placeholder="Enter your password"
-                    autoComplete="current-password"
-                    value={form.password}
-                    onChange={(event) => {
-                      setForm({ ...form, password: event.target.value });
-                      setErrorMessage("");
-                    }}
-                    required
-                  />
-                  <button
-                    className="login-visibility-button"
-                    type="button"
-                    onClick={() => setShowPassword(!showPassword)}
-                    aria-label={showPassword ? "Hide password" : "Show password"}
-                    aria-pressed={showPassword}
-                  >
-                    {showPassword ? (
-                      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <path d="m3 3 18 18M10.6 10.7a2 2 0 0 0 2.7 2.7" />
-                        <path d="M9.9 5.2A10.7 10.7 0 0 1 12 5c5.5 0 9 7 9 7a14.5 14.5 0 0 1-3.1 3.9M6.2 6.3C3.9 8 3 12 3 12s3.5 7 9 7c1.2 0 2.3-.3 3.2-.8" />
-                      </svg>
-                    ) : (
-                      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <path d="M3 12s3.5-7 9-7 9 7 9 7-3.5 7-9 7-9-7-9-7Z" />
-                        <circle cx="12" cy="12" r="2.5" />
-                      </svg>
-                    )}
-                  </button>
+              ) : codeSent ? (
+                <div className="login-field">
+                  <label htmlFor="login-code">One-time code</label>
+                  <div className="login-input-wrap">
+                    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <rect x="3.5" y="5.5" width="17" height="13" rx="2.5" />
+                      <path d="M7 10h.01M12 10h.01M17 10h.01M7 14h.01M12 14h.01M17 14h.01" />
+                    </svg>
+                    <input
+                      id="login-code"
+                      type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      pattern="[0-9]{6}"
+                      maxLength={6}
+                      placeholder="Enter the 6-digit code"
+                      value={code}
+                      onChange={(event) => {
+                        setCode(event.target.value.replace(/\D/g, "").slice(0, 6));
+                        setErrorMessage("");
+                      }}
+                      required
+                    />
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <p className="login-code-help">If email-code sign-in is enabled for this account, we’ll send a code to the address above.</p>
+              )}
 
               {errorMessage && (
                 <p className="login-error" role="alert">
@@ -188,6 +267,7 @@ export default function LoginPage() {
                   {errorMessage}
                 </p>
               )}
+              {noticeMessage && <p className="login-notice" role="status">{noticeMessage}</p>}
 
               <button
                 className="login-submit"
@@ -195,12 +275,29 @@ export default function LoginPage() {
                 disabled={isSubmitting}
                 aria-busy={isSubmitting}
               >
-                <span>{isSubmitting ? "Signing in..." : "Sign in to workspace"}</span>
+                <span>
+                  {isSubmitting
+                    ? mode === "password" ? "Signing in..." : codeSent ? "Verifying code..." : "Sending code..."
+                    : mode === "password" ? "Sign in to workspace" : codeSent ? "Verify code and sign in" : "Email me a code"}
+                </span>
                 {!isSubmitting && (
                   <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
                     <path d="M5 12h14m-6-6 6 6-6 6" />
                   </svg>
                 )}
+              </button>
+              {mode === "otp" && codeSent && (
+                <button className="login-mode-button" type="button" onClick={requestCode} disabled={isSubmitting}>
+                  Resend code
+                </button>
+              )}
+              <button
+                className="login-mode-button"
+                type="button"
+                onClick={() => changeMode(mode === "password" ? "otp" : "password")}
+                disabled={isSubmitting}
+              >
+                {mode === "password" ? "Sign in with a one-time email code" : "Use password instead"}
               </button>
             </form>
 

@@ -32,6 +32,7 @@ const tabLabels = {
   tasks: "My tasks",
   reports: "Reports",
   people: "People",
+  security: "Account security",
 };
 
 function formatDate(value) {
@@ -76,6 +77,7 @@ function AppIcon({ name }) {
     tasks: <><path d="m5 12 4 4L19 6" /><path d="M21 12v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h10" /></>,
     reports: <><path d="M4 20V10m8 10V4m8 16v-7" /><path d="M2 20h20" /></>,
     people: <><circle cx="9" cy="8" r="3" /><path d="M3 20v-1a6 6 0 0 1 12 0v1H3Zm13-15a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5v1h-3" /></>,
+    security: <><path d="M12 3 20 6v5c0 5-3.4 8.5-8 10-4.6-1.5-8-5-8-10V6l8-3Z" /><path d="m9 12 2 2 4-4" /></>,
     logout: <><path d="M10 17l5-5-5-5m5 5H3" /><path d="M12 3h6a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-6" /></>,
     arrow: <><path d="M5 12h14m-6-6 6 6-6 6" /></>,
     calendar: <><rect x="3" y="5" width="18" height="16" rx="2" /><path d="M16 3v4M8 3v4M3 10h18" /></>,
@@ -479,14 +481,14 @@ function TaskCard({ task, user, members, busy, onUpdate, onComment }) {
 }
 
 function UserForm({ busy, onCancel, onSubmit }) {
-  const [form, setForm] = useState({ name: "", email: "", role: "employee", password: "" });
+  const [form, setForm] = useState({ name: "", email: "", role: "employee" });
   return (
     <form className="workspace-form-panel workspace-form-panel--compact" onSubmit={(event) => {
       event.preventDefault();
       onSubmit(form);
     }}>
       <div className="workspace-form-panel-heading">
-        <div><p className="workspace-eyebrow">ORGANIZATION</p><h2>Add a person</h2></div>
+        <div><p className="workspace-eyebrow">ORGANIZATION</p><h2>Invite a person</h2></div>
         <button className="workspace-icon-button" type="button" onClick={onCancel} aria-label="Close user form"><AppIcon name="close" /></button>
       </div>
       <div className="workspace-form-grid">
@@ -501,13 +503,11 @@ function UserForm({ busy, onCancel, onSubmit }) {
             {Object.entries(roleLabels).map(([role, label]) => <option key={role} value={role}>{label}</option>)}
           </select>
         </label>
-        <label className="workspace-field">Temporary password
-          <input required type="password" minLength={8} maxLength={200} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} placeholder="At least 8 characters" />
-        </label>
       </div>
+      <p className="workspace-invitation-help">An invitation link will be emailed. When opened, it sends a one-time code to this address for sign-in.</p>
       <div className="workspace-form-actions">
         <button className="workspace-button workspace-button--quiet" type="button" onClick={onCancel}>Cancel</button>
-        <button className="workspace-button workspace-button--primary" disabled={busy} type="submit">{busy ? "Adding..." : "Add person"}</button>
+        <button className="workspace-button workspace-button--primary" disabled={busy} type="submit">{busy ? "Sending invitation..." : "Send invitation"}</button>
       </div>
     </form>
   );
@@ -534,6 +534,8 @@ export default function Workspace({ basePath, initialTab }) {
   const [tasks, setTasks] = useState([]);
   const [reports, setReports] = useState(null);
   const [users, setUsers] = useState([]);
+  const [invitations, setInvitations] = useState([]);
+  const [inviteLink, setInviteLink] = useState(null);
   const [selectedProject, setSelectedProject] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isBusy, setIsBusy] = useState(false);
@@ -546,12 +548,16 @@ export default function Workspace({ basePath, initialTab }) {
 
   async function fetchWorkspaceData(profile, projectId) {
     const userRequest = profile.role === "employee" ? Promise.resolve({ data: { users: [] } }) : API.get("/users");
-    const [dashboardResponse, projectResponse, taskResponse, reportResponse, userResponse, projectResponseDetail] = await Promise.all([
+    const invitationRequest = profile.role === "super_admin"
+      ? API.get("/invitations")
+      : Promise.resolve({ data: { invitations: [] } });
+    const [dashboardResponse, projectResponse, taskResponse, reportResponse, userResponse, invitationResponse, projectResponseDetail] = await Promise.all([
       API.get("/dashboard"),
       API.get("/projects"),
       API.get("/tasks"),
       API.get("/reports"),
       userRequest,
+      invitationRequest,
       projectId ? API.get(`/projects/${projectId}`) : Promise.resolve(null),
     ]);
     return {
@@ -560,6 +566,7 @@ export default function Workspace({ basePath, initialTab }) {
       tasks: taskResponse.data.tasks,
       reports: reportResponse.data,
       users: userResponse.data.users,
+      invitations: invitationResponse.data.invitations,
       selectedProject: projectResponseDetail?.data.project || null,
     };
   }
@@ -570,6 +577,7 @@ export default function Workspace({ basePath, initialTab }) {
     setTasks(data.tasks);
     setReports(data.reports);
     setUsers(data.users);
+    setInvitations(data.invitations);
     if (data.selectedProject) setSelectedProject(data.selectedProject);
   }
 
@@ -707,13 +715,44 @@ export default function Workspace({ basePath, initialTab }) {
     if (result) setShowMilestoneForm(false);
   }
 
-  async function addUser(payload) {
-    const result = await perform(() => API.post("/users", payload), "Person added.", null);
-    if (result) setShowUserForm(false);
+  async function createInvitation(payload) {
+    setInviteLink(null);
+    const result = await perform(
+      () => API.post("/invitations", payload),
+      "Invitation email sent. The user can request a one-time sign-in code from the link.",
+      null,
+    );
+    if (result?.data.invitation) {
+      setInviteLink({
+        email: result.data.invitation.email,
+        url: result.data.invitation.url,
+      });
+      setShowUserForm(false);
+    }
+  }
+
+  async function copyInvitationLink() {
+    if (!inviteLink) return;
+    try {
+      await navigator.clipboard.writeText(inviteLink.url);
+      setErrorMessage("");
+      setNotice("Invitation link copied. Share it with the user.");
+    } catch {
+      setErrorMessage("Copy was blocked. Select the invitation link and copy it manually.");
+    }
   }
 
   async function updateUser(userId, payload) {
     await perform(() => API.patch(`/users/${userId}`, payload), "Account role updated.", null);
+  }
+
+  async function changePassword(payload) {
+    const result = await perform(
+      () => API.post("/me/password", payload),
+      "Password updated.",
+      null,
+    );
+    return Boolean(result);
   }
 
   async function saveMembers(memberIds) {
@@ -754,6 +793,7 @@ export default function Workspace({ basePath, initialTab }) {
     { id: "projects", label: "Projects", icon: "projects" },
     { id: "tasks", label: user.role === "employee" ? "My tasks" : "Tasks", icon: "tasks" },
     { id: "reports", label: "Reports", icon: "reports" },
+    { id: "security", label: "Account security", icon: "security" },
     ...(user.role === "super_admin" ? [{ id: "people", label: "People", icon: "people" }] : []),
   ];
   const currentTitle = tabLabels[activeTab] || "Overview";
@@ -874,8 +914,24 @@ export default function Workspace({ basePath, initialTab }) {
 
           {activeTab === "reports" && <ReportsView reports={reports} dashboard={dashboard} projects={projects} />}
 
+          {activeTab === "security" && (
+            <AccountSecurityView user={user} busy={isBusy} onChangePassword={changePassword} />
+          )}
+
           {activeTab === "people" && user.role === "super_admin" && (
-            <PeopleView users={users} currentUser={user} showForm={showUserForm} busy={isBusy} onCreate={() => setShowUserForm(true)} onCancel={() => setShowUserForm(false)} onAddUser={addUser} onUpdateUser={updateUser} />
+            <PeopleView
+              users={users}
+              invitations={invitations}
+              currentUser={user}
+              showForm={showUserForm}
+              invitationLink={inviteLink}
+              busy={isBusy}
+              onCreate={() => setShowUserForm(true)}
+              onCancel={() => setShowUserForm(false)}
+              onCreateInvitation={createInvitation}
+              onCopyInvitationLink={copyInvitationLink}
+              onUpdateUser={updateUser}
+            />
           )}
         </div>
       </main>
@@ -1361,7 +1417,117 @@ function ReportsView({ reports, dashboard, projects }) {
   );
 }
 
-function PeopleView({ users, currentUser, showForm, busy, onCreate, onCancel, onAddUser, onUpdateUser }) {
+function AccountSecurityView({ user, busy, onChangePassword }) {
+  const otpLogin = Boolean(user.otp_login_enabled);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [formError, setFormError] = useState("");
+
+  async function submit(event) {
+    event.preventDefault();
+    setFormError("");
+    if (newPassword !== confirmPassword) {
+      setFormError("The new passwords do not match.");
+      return;
+    }
+
+    const payload = { newPassword };
+    if (!otpLogin) payload.currentPassword = currentPassword;
+    const updated = await onChangePassword(payload);
+    if (updated) {
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+    }
+  }
+
+  return (
+    <>
+      <PageHeading
+        eyebrow="ACCOUNT"
+        title="Account security"
+        description="Manage the password associated with your account."
+      />
+      <section className="workspace-form-panel">
+        <div className="workspace-form-panel-heading">
+          <div>
+            <p className="workspace-eyebrow">PASSWORD</p>
+            <h2>{otpLogin ? "Set or change password (optional)" : "Change password"}</h2>
+          </div>
+        </div>
+        {otpLogin && (
+          <p className="workspace-invitation-help">
+            Your sign-ins continue to use a one-time code sent to your email. The password is optional and does not replace email-code sign-in.
+          </p>
+        )}
+        {!otpLogin && (
+          <p className="workspace-invitation-help">
+            Enter your current password to confirm this change.
+          </p>
+        )}
+        <form className="workspace-form-grid" onSubmit={submit}>
+          {!otpLogin && (
+            <label className="workspace-field workspace-field--full">
+              Current password
+              <input
+                type="password"
+                autoComplete="current-password"
+                required
+                value={currentPassword}
+                onChange={(event) => setCurrentPassword(event.target.value)}
+              />
+            </label>
+          )}
+          <label className="workspace-field">
+            New password
+            <input
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              maxLength={200}
+              required
+              value={newPassword}
+              onChange={(event) => setNewPassword(event.target.value)}
+            />
+          </label>
+          <label className="workspace-field">
+            Confirm new password
+            <input
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              maxLength={200}
+              required
+              value={confirmPassword}
+              onChange={(event) => setConfirmPassword(event.target.value)}
+            />
+          </label>
+          {formError && <p className="workspace-alert workspace-alert--error" role="alert">{formError}</p>}
+          <div className="workspace-form-actions workspace-field--full">
+            <button className="workspace-button workspace-button--primary" type="submit" disabled={busy}>
+              {busy ? "Saving password..." : otpLogin ? "Save password" : "Change password"}
+            </button>
+          </div>
+        </form>
+      </section>
+    </>
+  );
+}
+
+function PeopleView({
+  users,
+  invitations,
+  currentUser,
+  showForm,
+  invitationLink,
+  busy,
+  onCreate,
+  onCancel,
+  onCreateInvitation,
+  onCopyInvitationLink,
+  onUpdateUser,
+}) {
   const counts = Object.keys(roleLabels).map((role) => ({
     role,
     count: users.filter((user) => user.role === role).length,
@@ -1371,15 +1537,33 @@ function PeopleView({ users, currentUser, showForm, busy, onCreate, onCancel, on
       <PageHeading
         eyebrow="ORGANIZATION"
         title="People"
-        description="Manage workspace access and make sure responsibilities have clear owners."
-        action={<button className="workspace-button workspace-button--primary" type="button" onClick={onCreate}><AppIcon name="plus" /> Add person</button>}
+        description="Invite people by email to set their password and join the workspace with the right role."
+        action={<button className="workspace-button workspace-button--primary" type="button" onClick={onCreate}><AppIcon name="plus" /> Invite person</button>}
       />
       <section className="workspace-role-summary">
         {counts.map((item) => (
           <div className="workspace-role-card" key={item.role}><span>{roleLabels[item.role]}</span><strong>{item.count}</strong></div>
         ))}
       </section>
-      {showForm && <UserForm busy={busy} onCancel={onCancel} onSubmit={onAddUser} />}
+      {showForm && <UserForm busy={busy} onCancel={onCancel} onSubmit={onCreateInvitation} />}
+      {invitationLink && (
+        <section className="workspace-panel workspace-invitation-link" aria-labelledby="invitation-link-title">
+          <div>
+            <p className="workspace-eyebrow">EMAIL SENT</p>
+            <h2 id="invitation-link-title">Invitation for {invitationLink.email}</h2>
+            <p>An invitation link was emailed. Opening it lets the recipient request a one-time sign-in code. The link expires in 72 hours.</p>
+          </div>
+          <div className="workspace-invitation-link-controls">
+            <input
+              aria-label="Invitation link"
+              readOnly
+              value={invitationLink.url}
+              onFocus={(event) => event.target.select()}
+            />
+            <button className="workspace-button workspace-button--primary workspace-button--small" type="button" onClick={onCopyInvitationLink}>Copy link</button>
+          </div>
+        </section>
+      )}
       <section className="workspace-panel workspace-people-panel">
         <div className="workspace-panel-heading"><div><p className="workspace-eyebrow">ACCESS DIRECTORY</p><h2>Team members <span className="workspace-count">{users.length}</span></h2></div></div>
         <div className="workspace-user-table-wrap">
@@ -1408,6 +1592,38 @@ function PeopleView({ users, currentUser, showForm, busy, onCreate, onCancel, on
             </tbody>
           </table>
         </div>
+      </section>
+      <section className="workspace-panel workspace-invitations-panel">
+        <div className="workspace-panel-heading">
+          <div><p className="workspace-eyebrow">ONBOARDING</p><h2>Invitations <span className="workspace-count">{invitations.filter((invitation) => invitation.status === "pending").length} pending</span></h2></div>
+        </div>
+        {invitations.length ? (
+          <div className="workspace-invitations-list">
+            {invitations.map((invitation) => (
+              <div className="workspace-invitation-row" key={invitation.id}>
+                <span className="workspace-table-person">
+                  <span className="workspace-avatar">{initials(invitation.name, invitation.email)}</span>
+                  <span><strong>{invitation.name}</strong><small>{invitation.email}</small></span>
+                </span>
+                <span className="workspace-invitation-role">{roleLabels[invitation.role]}</span>
+                <span className={statusClass(invitation.status)}>{invitation.status}</span>
+                <span className="workspace-invitation-expiry">
+                  {invitation.status === "pending" ? `Expires ${formatDate(invitation.expires_at)}` : formatDate(invitation.created_at)}
+                </span>
+                {invitation.status !== "accepted" && (
+                  <button
+                    className="workspace-text-button"
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onCreateInvitation({ name: invitation.name, email: invitation.email, role: invitation.role })}
+                  >
+                    Resend invitation
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : <p className="workspace-empty-inline">No invitations have been created yet.</p>}
       </section>
     </>
   );

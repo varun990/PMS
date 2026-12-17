@@ -1,16 +1,29 @@
 const { createServer } = require("node:http");
+const { existsSync } = require("node:fs");
 const {
+  createHash,
   createHmac,
   randomBytes,
+  randomInt,
   scryptSync,
   timingSafeEqual,
 } = require("node:crypto");
 const { DatabaseSync } = require("node:sqlite");
 const { join } = require("node:path");
+const nodemailer = require("nodemailer");
+
+const envFile = join(__dirname, ".env");
+if (existsSync(envFile)) process.loadEnvFile(envFile);
 
 const port = Number(process.env.PORT || 5000);
 const database = new DatabaseSync(join(__dirname, "database.db"));
 const roles = new Set(["super_admin", "project_manager", "team_lead", "employee"]);
+const roleLabels = {
+  super_admin: "Super Admin",
+  project_manager: "Project Manager",
+  team_lead: "Team Lead",
+  employee: "Employee",
+};
 const projectStatuses = new Set(["planning", "active", "on_hold", "completed"]);
 const taskStatuses = new Set(["todo", "in_progress", "blocked", "review", "completed"]);
 const taskPriorities = new Set(["low", "medium", "high"]);
@@ -103,7 +116,41 @@ function migrateUsers() {
 
 database.exec("PRAGMA foreign_keys = ON");
 migrateUsers();
+const userColumns = new Set(
+  database.prepare("PRAGMA table_info(users)").all().map((column) => column.name),
+);
+if (!userColumns.has("otp_login_enabled")) {
+  database.exec("ALTER TABLE users ADD COLUMN otp_login_enabled INTEGER NOT NULL DEFAULT 0 CHECK (otp_login_enabled IN (0, 1))");
+}
 database.exec(`
+  CREATE TABLE IF NOT EXISTS invitations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('super_admin', 'project_manager', 'team_lead', 'employee')),
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TEXT NOT NULL,
+    accepted_at TEXT,
+    revoked_at TEXT,
+    created_by INTEGER NOT NULL REFERENCES users(id),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_invitations_pending_email
+    ON invitations(email) WHERE accepted_at IS NULL AND revoked_at IS NULL;
+  CREATE INDEX IF NOT EXISTS idx_invitations_created_by ON invitations(created_by, created_at);
+  CREATE TABLE IF NOT EXISTS email_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    purpose TEXT NOT NULL CHECK (purpose IN ('invitation', 'login')),
+    invitation_id INTEGER REFERENCES invitations(id),
+    code_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    consumed_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_email_codes_lookup
+    ON email_codes(email, purpose, invitation_id, created_at);
   CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -200,6 +247,221 @@ function sendJson(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
+function getEmailSettings() {
+  const host = process.env.SMTP_HOST?.trim();
+  const from = process.env.SMTP_FROM?.trim();
+  if (!host || !from) {
+    throw new HttpError(503, "Email delivery is not configured. Set SMTP_HOST and SMTP_FROM in bone/backend/.env.");
+  }
+
+  const portValue = process.env.SMTP_PORT || "587";
+  if (!/^\d+$/.test(portValue)) throw new HttpError(503, "SMTP_PORT must be a valid port number.");
+  const port = Number(portValue);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new HttpError(503, "SMTP_PORT must be between 1 and 65535.");
+  }
+
+  function readBoolean(name, fallback) {
+    const value = process.env[name]?.trim().toLowerCase();
+    if (value === undefined || value === "") return fallback;
+    if (value === "true") return true;
+    if (value === "false") return false;
+    throw new HttpError(503, `${name} must be true or false.`);
+  }
+
+  const secure = readBoolean("SMTP_SECURE", port === 465);
+  const requireTLS = readBoolean("SMTP_REQUIRE_TLS", !secure);
+  const username = process.env.SMTP_USER?.trim();
+  const password = process.env.SMTP_PASS;
+  if (Boolean(username) !== Boolean(password)) {
+    throw new HttpError(503, "Set both SMTP_USER and SMTP_PASS in bone/backend/.env. For Gmail, SMTP_PASS must be an App Password.");
+  }
+
+  const configuredAppUrl = process.env.APP_BASE_URL?.trim()
+    || process.env.FRONTEND_ORIGIN?.trim()
+    || (process.env.NODE_ENV === "production" ? "" : "http://localhost:3000");
+  if (!configuredAppUrl) {
+    throw new HttpError(503, "Set APP_BASE_URL to the frontend URL before sending invitations.");
+  }
+
+  let appUrl;
+  try {
+    appUrl = new URL(configuredAppUrl);
+  } catch {
+    throw new HttpError(503, "APP_BASE_URL must be a valid frontend URL.");
+  }
+  if (!["http:", "https:"].includes(appUrl.protocol) || appUrl.username || appUrl.password) {
+    throw new HttpError(503, "APP_BASE_URL must use HTTP or HTTPS and must not contain credentials.");
+  }
+  if (process.env.NODE_ENV === "production" && appUrl.protocol !== "https:") {
+    throw new HttpError(503, "APP_BASE_URL must use HTTPS in production.");
+  }
+
+  return {
+    host,
+    port,
+    secure,
+    requireTLS,
+    from,
+    auth: username ? { user: username, pass: password } : undefined,
+    appBaseUrl: appUrl.origin,
+  };
+}
+
+function escapeHtml(value) {
+  return value.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;",
+  })[character]);
+}
+
+async function sendSmtpEmail(settings, recipient, message) {
+  const transporter = nodemailer.createTransport({
+    host: settings.host,
+    port: settings.port,
+    secure: settings.secure,
+    requireTLS: settings.requireTLS,
+    auth: settings.auth,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 20000,
+  });
+
+  let result;
+  try {
+    result = await transporter.sendMail({
+      from: settings.from,
+      to: recipient,
+      ...message,
+    });
+  } catch (error) {
+    console.error(`Email delivery failed (${error?.code || "UNKNOWN"}).`);
+    throw new HttpError(502, "The email could not be sent. Check SMTP settings and connectivity, then try again.");
+  } finally {
+    transporter.close();
+  }
+
+  const acceptedRecipients = Array.isArray(result.accepted) ? result.accepted : [];
+  if (!acceptedRecipients.some((accepted) => String(accepted).toLowerCase() === recipient.toLowerCase())) {
+    console.error("The SMTP server did not accept the email recipient.");
+    throw new HttpError(502, "The email was not accepted by the SMTP server. Check the recipient and try again.");
+  }
+}
+
+async function sendInvitationEmail(settings, invitation, invitationUrl) {
+  const roleLabel = roleLabels[invitation.role];
+  const safeName = escapeHtml(invitation.name);
+  const safeRole = escapeHtml(roleLabel);
+  const safeUrl = escapeHtml(invitationUrl);
+  await sendSmtpEmail(settings, invitation.email, {
+    subject: `You're invited to join PMS as ${roleLabel}`,
+    text: `Hello ${invitation.name},\n\nYou have been invited to join PMS as a ${roleLabel}. Open this one-time invitation link to request a sign-in code:\n${invitationUrl}\n\nThe invitation expires in 72 hours.`,
+    html: `<p>Hello ${safeName},</p><p>You have been invited to join PMS as a <strong>${safeRole}</strong>.</p><p><a href="${safeUrl}">Open your invitation</a> to request a one-time sign-in code.</p><p>This invitation expires in 72 hours.</p>`,
+  });
+}
+
+function hashEmailCode(email, purpose, code) {
+  return createHmac("sha256", tokenSecret)
+    .update(`${purpose}:${email}:${code}`)
+    .digest("hex");
+}
+
+async function issueEmailCode(settings, email, purpose, invitationId = null) {
+  const code = String(randomInt(100000, 1000000));
+  let codeId;
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    database.prepare("DELETE FROM email_codes WHERE created_at < datetime('now', '-1 day')").run();
+    const recent = database.prepare(`
+      SELECT COUNT(*) AS count
+      FROM email_codes
+      WHERE email = ? AND purpose = ? AND created_at >= datetime('now', '-1 minute')
+    `).get(email, purpose).count;
+    if (recent >= 1) throw new HttpError(429, "Wait one minute before requesting another code.");
+    const hourly = database.prepare(`
+      SELECT COUNT(*) AS count
+      FROM email_codes
+      WHERE email = ? AND purpose = ? AND created_at >= datetime('now', '-1 hour')
+    `).get(email, purpose).count;
+    if (hourly >= 5) throw new HttpError(429, "Too many code requests. Try again in an hour.");
+
+    database.prepare(`
+      UPDATE email_codes SET consumed_at = CURRENT_TIMESTAMP
+      WHERE email = ? AND purpose = ? AND invitation_id IS ? AND consumed_at IS NULL
+    `).run(email, purpose, invitationId);
+    const result = database.prepare(`
+      INSERT INTO email_codes (email, purpose, invitation_id, code_hash, expires_at)
+      VALUES (?, ?, ?, ?, datetime('now', '+10 minutes'))
+    `).run(email, purpose, invitationId, hashEmailCode(email, purpose, code));
+    codeId = Number(result.lastInsertRowid);
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+
+  const invitationCopy = purpose === "invitation";
+  try {
+    await sendSmtpEmail(settings, email, {
+      subject: invitationCopy ? "Your PMS invitation sign-in code" : "Your PMS sign-in code",
+      text: `Your one-time code is ${code}. Enter it in PMS to ${invitationCopy ? "accept your invitation" : "sign in"}. It expires in 10 minutes. If you did not request it, you can ignore this email.`,
+      html: `<p>Your one-time PMS code is:</p><p style="font-size:24px;font-weight:bold;letter-spacing:5px">${code}</p><p>Enter it to ${invitationCopy ? "accept your invitation" : "sign in"}. It expires in 10 minutes. If you did not request it, you can ignore this email.</p>`,
+    });
+  } catch (error) {
+    database.prepare(`
+      UPDATE email_codes SET consumed_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND consumed_at IS NULL
+    `).run(codeId);
+    throw error;
+  }
+}
+
+function consumeEmailCode(email, purpose, code, invitationId = null) {
+  let codeRow;
+  let validationError;
+  database.exec("BEGIN IMMEDIATE");
+  try {
+    codeRow = database.prepare(`
+      SELECT id, code_hash, attempts
+      FROM email_codes
+      WHERE email = ? AND purpose = ? AND invitation_id IS ? AND consumed_at IS NULL
+        AND expires_at > CURRENT_TIMESTAMP
+      ORDER BY created_at DESC, id DESC
+      LIMIT 1
+    `).get(email, purpose, invitationId);
+
+    if (!codeRow) {
+      validationError = new HttpError(401, "The code is invalid or expired. Request a new one and try again.");
+    } else if (codeRow.attempts >= 5) {
+      database.prepare("UPDATE email_codes SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?").run(codeRow.id);
+      validationError = new HttpError(401, "The code is invalid or expired. Request a new one and try again.");
+    } else {
+      const expected = Buffer.from(codeRow.code_hash, "hex");
+      const supplied = Buffer.from(hashEmailCode(email, purpose, code), "hex");
+      if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) {
+        const attempts = codeRow.attempts + 1;
+        database.prepare(`
+          UPDATE email_codes SET attempts = ?,
+            consumed_at = CASE WHEN ? >= 5 THEN CURRENT_TIMESTAMP ELSE consumed_at END
+          WHERE id = ?
+        `).run(attempts, attempts, codeRow.id);
+        validationError = new HttpError(401, "The code is invalid or expired. Request a new one and try again.");
+      } else {
+        database.prepare("UPDATE email_codes SET consumed_at = CURRENT_TIMESTAMP WHERE id = ?").run(codeRow.id);
+      }
+    }
+    database.exec("COMMIT");
+  } catch (error) {
+    database.exec("ROLLBACK");
+    throw error;
+  }
+  if (validationError) throw validationError;
+  return codeRow;
+}
+
 function readJson(request) {
   return new Promise((resolve, reject) => {
     let body = "";
@@ -283,6 +545,10 @@ function createToken(user) {
   return `${header}.${payload}.${signature}`;
 }
 
+function hashInvitationToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+
 function authenticate(request) {
   const authorization = request.headers.authorization || "";
   const match = authorization.match(/^Bearer ([\w.-]+)$/);
@@ -310,7 +576,7 @@ function authenticate(request) {
   }
 
   const user = database.prepare(
-    "SELECT id, email, name, role FROM users WHERE id = ?",
+    "SELECT id, email, name, role, otp_login_enabled FROM users WHERE id = ?",
   ).get(claims.sub);
   if (!user) throw new HttpError(401, "Your account is no longer available.");
   return user;
@@ -374,7 +640,7 @@ function canManageTasks(project, user) {
 
 function getUser(userId) {
   const user = database.prepare(
-    "SELECT id, email, name, role FROM users WHERE id = ?",
+    "SELECT id, email, name, role, otp_login_enabled FROM users WHERE id = ?",
   ).get(userId);
   if (!user) throw new HttpError(404, "User not found.");
   return user;
@@ -635,9 +901,12 @@ async function handleRequest(request, response) {
       throw new HttpError(400, "Email and password are required.");
     }
     const user = database.prepare(
-      "SELECT id, email, name, password_hash, salt, role FROM users WHERE email = ?",
+      "SELECT id, email, name, password_hash, salt, role, otp_login_enabled FROM users WHERE email = ?",
     ).get(body.email.trim().toLowerCase());
     if (!user) throw new HttpError(401, "Invalid email or password.");
+    if (user.otp_login_enabled) {
+      throw new HttpError(403, "This account uses email-code sign-in. Request a one-time code to continue.");
+    }
     const candidate = scryptSync(body.password, user.salt, 64);
     const storedHash = Buffer.from(user.password_hash, "hex");
     if (candidate.length !== storedHash.length || !timingSafeEqual(candidate, storedHash)) {
@@ -651,10 +920,172 @@ async function handleRequest(request, response) {
     return;
   }
 
+  if (method === "POST" && path === "/login/code") {
+    const body = await readJson(request);
+    requireObject(body);
+    const email = requiredText(body.email, "Email", 254).toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400, "Enter a valid email address.");
+    const emailSettings = getEmailSettings();
+    const user = database.prepare(
+      "SELECT id FROM users WHERE email = ? AND otp_login_enabled = 1",
+    ).get(email);
+    if (user) await issueEmailCode(emailSettings, email, "login");
+    sendJson(response, 202, {
+      message: "If email-code sign-in is enabled for this address, a one-time code has been sent.",
+    });
+    return;
+  }
+
+  if (method === "POST" && path === "/login/verify-code") {
+    const body = await readJson(request);
+    requireObject(body);
+    const email = requiredText(body.email, "Email", 254).toLowerCase();
+    const code = requiredText(body.code, "One-time code", 6);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new HttpError(400, "Enter a valid email address.");
+    if (!/^\d{6}$/.test(code)) throw new HttpError(400, "Enter the six-digit code from your email.");
+    const user = database.prepare(`
+      SELECT id FROM users WHERE email = ? AND otp_login_enabled = 1
+    `).get(email);
+    if (!user) throw new HttpError(401, "The code is invalid or expired. Request a new one and try again.");
+    consumeEmailCode(email, "login", code);
+    const authenticatedUser = getUser(user.id);
+    sendJson(response, 200, {
+      token: createToken(authenticatedUser),
+      role: authenticatedUser.role,
+      user: authenticatedUser,
+    });
+    return;
+  }
+
+  if (method === "GET" && path.startsWith("/invitations/")) {
+    const token = path.slice("/invitations/".length);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+      throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+    }
+    const invitation = database.prepare(`
+      SELECT email, name, role, expires_at
+      FROM invitations
+      WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL
+        AND expires_at > CURRENT_TIMESTAMP
+    `).get(hashInvitationToken(token));
+    if (!invitation) throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+    response.setHeader("Cache-Control", "no-store");
+    sendJson(response, 200, { invitation });
+    return;
+  }
+
+  if (method === "POST" && path === "/invitations/code") {
+    const body = await readJson(request);
+    requireObject(body);
+    const token = requiredText(body.token, "Invitation token", 128);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+      throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+    }
+    const invitation = database.prepare(`
+      SELECT id, email
+      FROM invitations
+      WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL
+        AND expires_at > CURRENT_TIMESTAMP
+    `).get(hashInvitationToken(token));
+    if (!invitation) throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+    const emailSettings = getEmailSettings();
+    await issueEmailCode(emailSettings, invitation.email, "invitation", invitation.id);
+    sendJson(response, 202, { message: "A one-time code was sent to the invited email address." });
+    return;
+  }
+
+  if (method === "POST" && path === "/invitations/accept") {
+    const body = await readJson(request);
+    requireObject(body);
+    const token = requiredText(body.token, "Invitation token", 128);
+    const code = requiredText(body.code, "One-time code", 6);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) {
+      throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+    }
+    if (!/^\d{6}$/.test(code)) throw new HttpError(400, "Enter the six-digit code from your email.");
+    const pendingInvitation = database.prepare(`
+      SELECT id, email
+      FROM invitations
+      WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL
+        AND expires_at > CURRENT_TIMESTAMP
+    `).get(hashInvitationToken(token));
+    if (!pendingInvitation) throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+    consumeEmailCode(pendingInvitation.email, "invitation", code, pendingInvitation.id);
+
+    database.exec("BEGIN IMMEDIATE");
+    let acceptedUser;
+    try {
+      const invitation = database.prepare(`
+        SELECT id, email, name, role
+        FROM invitations
+        WHERE token_hash = ? AND accepted_at IS NULL AND revoked_at IS NULL
+          AND expires_at > CURRENT_TIMESTAMP
+      `).get(hashInvitationToken(token));
+      if (!invitation) throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+      const salt = randomBytes(16).toString("hex");
+      const inaccessiblePassword = randomBytes(32).toString("base64url");
+      const passwordHash = scryptSync(inaccessiblePassword, salt, 64).toString("hex");
+      const result = database.prepare(`
+        INSERT INTO users (email, password_hash, salt, role, name, otp_login_enabled)
+        VALUES (?, ?, ?, ?, ?, 1)
+      `).run(invitation.email, passwordHash, salt, invitation.role, invitation.name);
+      const accepted = database.prepare(`
+        UPDATE invitations SET accepted_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL
+          AND expires_at > CURRENT_TIMESTAMP
+      `).run(invitation.id);
+      if (accepted.changes !== 1) {
+        throw new HttpError(410, "This invitation is invalid, expired, or already used.");
+      }
+      acceptedUser = getUser(Number(result.lastInsertRowid));
+      database.exec("COMMIT");
+    } catch (error) {
+      database.exec("ROLLBACK");
+      if (error.errcode === 2067) {
+        throw new HttpError(409, "An account with that email already exists.");
+      }
+      throw error;
+    }
+    sendJson(response, 201, {
+      token: createToken(acceptedUser),
+      role: acceptedUser.role,
+      user: acceptedUser,
+    });
+    return;
+  }
+
   const user = authenticate(request);
 
   if (method === "GET" && path === "/me") {
     sendJson(response, 200, { user });
+    return;
+  }
+
+  if (method === "POST" && path === "/me/password") {
+    const body = await readJson(request);
+    requireObject(body);
+    const newPassword = body.newPassword;
+    if (typeof newPassword !== "string" || newPassword.length < 8 || newPassword.length > 200 || !newPassword.trim()) {
+      throw new HttpError(400, "Password must be between 8 and 200 characters.");
+    }
+    if (!user.otp_login_enabled) {
+      if (typeof body.currentPassword !== "string") {
+        throw new HttpError(400, "Enter your current password.");
+      }
+      const current = database.prepare(
+        "SELECT password_hash, salt FROM users WHERE id = ?",
+      ).get(user.id);
+      const candidate = scryptSync(body.currentPassword, current.salt, 64);
+      const storedHash = Buffer.from(current.password_hash, "hex");
+      if (candidate.length !== storedHash.length || !timingSafeEqual(candidate, storedHash)) {
+        throw new HttpError(401, "Your current password is incorrect.");
+      }
+    }
+    const salt = randomBytes(16).toString("hex");
+    const passwordHash = scryptSync(newPassword, salt, 64).toString("hex");
+    database.prepare("UPDATE users SET password_hash = ?, salt = ? WHERE id = ?")
+      .run(passwordHash, salt, user.id);
+    sendJson(response, 200, { passwordUpdated: true });
     return;
   }
 
@@ -679,32 +1110,84 @@ async function handleRequest(request, response) {
     return;
   }
 
-  if (path === "/users" && method === "POST") {
+  if (path === "/invitations" && method === "GET") {
+    requireRole(user, ["super_admin"]);
+    const invitations = database.prepare(`
+      SELECT i.id, i.email, i.name, i.role, i.created_at, i.expires_at, i.accepted_at, i.revoked_at,
+        CASE
+          WHEN i.accepted_at IS NOT NULL THEN 'accepted'
+          WHEN i.revoked_at IS NOT NULL THEN 'revoked'
+          WHEN i.expires_at <= CURRENT_TIMESTAMP THEN 'expired'
+          ELSE 'pending'
+        END AS status
+      FROM invitations i
+      WHERE i.id = (
+        SELECT MAX(latest.id) FROM invitations latest WHERE latest.email = i.email
+      )
+      ORDER BY i.created_at DESC, i.id DESC
+    `).all();
+    sendJson(response, 200, { invitations });
+    return;
+  }
+
+  if (path === "/invitations" && method === "POST") {
     requireRole(user, ["super_admin"]);
     const body = await readJson(request);
     requireObject(body);
     const name = requiredText(body.name, "Name", 120);
     const email = requiredText(body.email, "Email", 254).toLowerCase();
-    const password = requiredText(body.password, "Password", 200);
     const role = validateStatus(body.role, roles, "Role");
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       throw new HttpError(400, "Enter a valid email address.");
     }
-    if (password.length < 8) throw new HttpError(400, "Password must be at least 8 characters.");
-    const salt = randomBytes(16).toString("hex");
-    const hash = scryptSync(password, salt, 64).toString("hex");
+    const emailSettings = getEmailSettings();
+    const token = randomBytes(32).toString("base64url");
+    const invitationUrl = new URL(`/invite/${encodeURIComponent(token)}`, emailSettings.appBaseUrl).toString();
+    let invitation;
+    database.exec("BEGIN IMMEDIATE");
     try {
-      const result = database.prepare(
-        "INSERT INTO users (email, password_hash, salt, role, name) VALUES (?, ?, ?, ?, ?)",
-      ).run(email, hash, salt, role, name);
-      sendJson(response, 201, { user: getUser(Number(result.lastInsertRowid)) });
+      if (database.prepare("SELECT id FROM users WHERE email = ?").get(email)) {
+        throw new HttpError(409, "An account with that email already exists.");
+      }
+      database.prepare(`
+        UPDATE invitations SET revoked_at = CURRENT_TIMESTAMP
+        WHERE email = ? AND accepted_at IS NULL AND revoked_at IS NULL
+      `).run(email);
+      const result = database.prepare(`
+        INSERT INTO invitations (email, name, role, token_hash, expires_at, created_by)
+        VALUES (?, ?, ?, ?, datetime('now', '+72 hours'), ?)
+      `).run(email, name, role, hashInvitationToken(token), user.id);
+      invitation = database.prepare(`
+        SELECT id, email, name, role, created_at, expires_at
+        FROM invitations WHERE id = ?
+      `).get(Number(result.lastInsertRowid));
+      database.exec("COMMIT");
     } catch (error) {
+      database.exec("ROLLBACK");
       if (error.errcode === 2067) {
         throw new HttpError(409, "An account with that email already exists.");
       }
       throw error;
     }
+    try {
+      await sendInvitationEmail(emailSettings, invitation, invitationUrl);
+    } catch (error) {
+      database.prepare(`
+        UPDATE invitations SET revoked_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND accepted_at IS NULL AND revoked_at IS NULL
+      `).run(invitation.id);
+      throw error;
+    }
+    sendJson(response, 201, {
+      invitation: { ...invitation, url: invitationUrl },
+      emailSent: true,
+    });
     return;
+  }
+
+  if (path === "/users" && method === "POST") {
+    requireRole(user, ["super_admin"]);
+    throw new HttpError(410, "Use an invitation to create accounts.");
   }
 
   const userMatch = path.match(/^\/users\/(\d+)$/);
